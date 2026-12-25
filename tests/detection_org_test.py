@@ -1,13 +1,11 @@
+"""Run an Edge TPU detector with --model MODEL --labels LABELS [--output RESULT.jpg]."""
+
 import argparse
 import time
+from pathlib import Path
 
-from PIL import Image
-from PIL import ImageDraw
 
-from pycoral.adapters import common
-from pycoral.adapters import detect
-from pycoral.utils.dataset import read_label_file
-from pycoral.utils.edgetpu import make_interpreter
+TEST_DATA = Path(__file__).resolve().parents[1] / "src" / "segments_runner" / "test_data"
 
 
 def draw_objects(draw, objs, labels):
@@ -25,22 +23,36 @@ def draw_objects(draw, objs, labels):
 
 
 def main():
-    image_path = "segments_runner/test_data/face.jpg"
-    label_path = "segments_runner/test_data/coco_labels.txt"
-    model_path = (
-        "models/tf2_ssd_mobilenet_v2_coco17_ptq_edgetpu.tflite"
-    )
-    output_path = "segments_runner/test_data/det_output_org.jpg"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", required=True, type=Path, help="Edge TPU detector (not bundled)")
+    parser.add_argument("--labels", required=True, type=Path, help="Labels matching the detector")
+    parser.add_argument("--image", type=Path, default=TEST_DATA / "face.jpg", help="Input image")
+    parser.add_argument("--output", type=Path, help="Save an annotated image to a new file")
+    args = parser.parse_args()
+    for path in (args.model, args.labels, args.image):
+        if not path.is_file():
+            parser.error(f"File not found: {path}")
+    if args.output is not None:
+        if args.output.exists():
+            parser.error(f"Output already exists: {args.output}")
+        if not args.output.parent.is_dir():
+            parser.error(f"Output directory not found: {args.output.parent}")
 
-    labels = read_label_file(label_path)
-    interpreter = make_interpreter(model_path)
+    from PIL import Image, ImageDraw
+    from pycoral.adapters import common, detect
+    from pycoral.utils.dataset import read_label_file
+    from pycoral.utils.edgetpu import make_interpreter
+
+    labels = read_label_file(str(args.labels))
+    interpreter = make_interpreter(str(args.model))
     interpreter.allocate_tensors()
 
-    image = Image.open(image_path)
+    with Image.open(args.image) as source:
+        image = source.convert("RGB")
     _, scale = common.set_resized_input(
         interpreter,
         image.size,
-        lambda size: image.resize(size, Image.LANCZOS),
+        lambda size: image.resize(size, Image.Resampling.LANCZOS),
     )
     print(f"scale: {scale}")
 
@@ -66,9 +78,11 @@ def main():
         print("  score: ", obj.score)
         print("  bbox:  ", obj.bbox)
 
-    image = image.convert("RGB")
-    draw_objects(ImageDraw.Draw(image), objs, labels)
-    image.save(output_path)
+    if args.output is not None:
+        draw_objects(ImageDraw.Draw(image), objs, labels)
+        with args.output.open("xb") as output:
+            image.save(output)
+        print(f"Detection result saved to {args.output}")
 
 
 if __name__ == "__main__":

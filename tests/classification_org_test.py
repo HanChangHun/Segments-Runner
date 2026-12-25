@@ -1,32 +1,40 @@
+"""Classify the sample image or pass --model MODEL --labels LABELS --image IMAGE."""
+
+import argparse
 import time
+from pathlib import Path
 
-from PIL import Image
-from pycoral.adapters import classify
-from pycoral.adapters import common
-from pycoral.utils.dataset import read_label_file
-from pycoral.utils.edgetpu import make_interpreter
 
-import tflite_runtime.interpreter as tflite
+ROOT = Path(__file__).resolve().parents[1]
+TEST_DATA = ROOT / "src" / "segments_runner" / "test_data"
 
 
 def main():
-    org_model_path = "models/mobilenet_v2_1.0_224_inat_bird_quant_edgetpu.tflite"
-    org_model_path = "/home/chun/workspaces/tpu/temp/co_compile_test/efficientnet_m_8_edgetpu.tflite"
-    # org_model_path = "/home/chun/workspaces/tpu/temp/co_compile_test/efficientnet_m_edgetpu.tflite"
-    image_path = "segments_runner/test_data/parrot.jpg"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, help="Edge TPU classifier (default: bundled MobileNet V2)")
+    parser.add_argument("--labels", type=Path, help="Class labels for the supplied model")
+    parser.add_argument("--image", type=Path, default=TEST_DATA / "parrot.jpg", help="Input image")
+    args = parser.parse_args()
+    if (args.model is None) != (args.labels is None):
+        parser.error("Specify --model and --labels together or use the bundled ImageNet example.")
+    model = args.model or ROOT / "models" / "mobilenet_v2_edgetpu.tflite"
+    label_file = args.labels or TEST_DATA / "imagenet_labels.txt"
+    for path in (model, label_file, args.image):
+        if not path.is_file():
+            parser.error(f"File not found: {path}")
 
-    labels = read_label_file("segments_runner/test_data/inat_bird_labels.txt")
-    # delegate_path = (
-    #     "/home/chun/workspaces/tpu/libedgetpus/libedgetpu-separate-cache-inference/out/direct/k8/libedgetpu.so.1.0"
-    # )
-    # delegate = tflite.load_delegate(delegate_path)
-    delegate = None
+    from PIL import Image
+    from pycoral.adapters import classify, common
+    from pycoral.utils.dataset import read_label_file
+    from pycoral.utils.edgetpu import make_interpreter
 
-    interpreter = make_interpreter(org_model_path, delegate=delegate)
+    labels = read_label_file(str(label_file))
+    interpreter = make_interpreter(str(model))
     interpreter.allocate_tensors()
 
     size = common.input_size(interpreter)
-    image = Image.open(image_path).convert("RGB").resize(size, Image.Resampling.LANCZOS)
+    with Image.open(args.image) as source:
+        image = source.convert("RGB").resize(size, Image.Resampling.LANCZOS)
     common.set_input(interpreter, image)
 
     # Run inference
