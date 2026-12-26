@@ -15,8 +15,8 @@ pip install segments-runner
 1. **Clone the Repository**  
 
    ```shell
-   git clone https://github.com/HanChangHun/SegmentsRunner.git
-   cd SegmentsRunner
+   git clone https://github.com/HanChangHun/edgetpu-segments-runner.git
+   cd edgetpu-segments-runner
    ```
 
 2. **Install the Package**  
@@ -28,19 +28,12 @@ pip install segments-runner
 
 ### Install Using `uv`
 
-If you prefer using `uv` for dependency management, you can install the package as follows:
+From the cloned repository, use a compatible Python environment with access
+to the Coral packages. The dependencies are declared in [pyproject.toml](pyproject.toml).
 
-1. **Install Dependencies**
-
-    ```sh
-    uv pip install -r requirements.txt
-    ```
-
-2. **Install SegmentsRunner**
-
-    ```sh
-    uv pip install .
-    ```
+```sh
+uv pip install .
+```
 
 ## Usage Examples
 

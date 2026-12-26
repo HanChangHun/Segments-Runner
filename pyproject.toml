@@ -35,9 +35,9 @@ include-package-data = true
 where = ["src"]
 
 [project.urls]
-"Homepage" = "https://github.com/HanChangHun/Segments-Runner"
-"Repository" = "https://github.com/HanChangHun/Segments-Runner"
-"Issues" = "https://github.com/HanChangHun/Segments-Runner/issues"
+"Homepage" = "https://github.com/HanChangHun/edgetpu-segments-runner"
+"Repository" = "https://github.com/HanChangHun/edgetpu-segments-runner"
+"Issues" = "https://github.com/HanChangHun/edgetpu-segments-runner/issues"
 
 [dependency-groups]
 dev = ["pytest>=7.0", "build>=1.1.1", "twine>=4.0.2"]
