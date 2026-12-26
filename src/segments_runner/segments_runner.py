@@ -1,175 +1,221 @@
+"""Run a chain of Edge TPU model segments with optional cache interpreters."""
+
 import time
-import collections
+from collections import namedtuple
+from numbers import Integral
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import numpy as np
 from PIL import Image
-import tflite_runtime.interpreter as tflite
-from pycoral.adapters import common as pycoral_common
-from pycoral.adapters import classify as pycoral_classify
-from pycoral.adapters.detect import BBox
-from pycoral.utils.dataset import read_label_file
-from pycoral.utils.edgetpu import make_interpreter
 
 
-Class = collections.namedtuple("Class", ["id", "score"])
-Object = collections.namedtuple("Object", ["id", "score", "bbox"])
+Class = namedtuple("Class", ["id", "score"])
+Object = namedtuple("Object", ["id", "score", "bbox"])
+_Path = Union[str, Path]
+_DATA_DIR = Path(__file__).resolve().parent / "test_data"
+
+
+def _is_ce_mode(delegate_path):
+    return bool(delegate_path and "_ce" in str(delegate_path))
+
+
+def _ce_model_paths(model_path):
+    path = Path(model_path)
+    return (
+        path.with_name(f"{path.stem}_c{path.suffix}"),
+        path.with_name(f"{path.stem}_e{path.suffix}"),
+    )
+
+
+def _load_delegate(path, device):
+    if not path:
+        return None
+    try:
+        from tflite_runtime.interpreter import load_delegate
+    except ImportError as error:
+        raise ImportError("A custom delegate requires tflite_runtime") from error
+    if device:
+        return load_delegate(str(path), {"device": device})
+    return load_delegate(str(path))
+
+
+def _elapsed_ms(start):
+    if start is not None:
+        return (time.perf_counter() - start) * 1000
+
+
+def _classification_scores(output, scale, zero_point):
+    # Detach scores from the interpreter and widen before subtracting from uint8.
+    scores = output.flatten()
+    if np.issubdtype(scores.dtype, np.integer):
+        return scale * (scores.astype(np.int64) - zero_point)
+    return scores
+
+
+def _resize_rgb(image, size):
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def _detection_outputs(interpreter):
+    """Normalize the signature and both positional SSD output layouts."""
+    get_signatures = getattr(interpreter, "_get_full_signature_list", None)
+    signatures = get_signatures() if get_signatures else None
+    if signatures:
+        if len(signatures) != 1:
+            raise ValueError("Only support model with one signature.")
+        try:
+            outputs = next(iter(signatures.values()))["outputs"]
+            indices = [outputs[f"output_{i}"] for i in range(4)]
+        except KeyError as error:
+            raise ValueError(f"Missing detection signature field: {error}") from error
+        count, scores, class_ids, boxes = (interpreter.tensor(i)() for i in indices)
+    else:
+        from pycoral.adapters import common
+
+        if len(interpreter.get_output_details()) < 4:
+            raise ValueError("Detection requires four output tensors")
+        first, second, third, fourth = (
+            common.output_tensor(interpreter, i) for i in range(4)
+        )
+        # A single detection can make both the count and class tensor size 1.
+        if first.ndim == 3 and first.shape[-1] == 4:
+            boxes, class_ids, scores, count = first, second, third, fourth
+        else:
+            scores, boxes, count, class_ids = first, second, third, fourth
+
+    if boxes.ndim != 3 or boxes.shape[0] != 1 or boxes.shape[-1] != 4:
+        raise ValueError("Expected detection boxes shaped [1, N, 4]")
+    if any(tensor.ndim != 2 or tensor.shape[0] != 1 for tensor in (class_ids, scores)):
+        raise ValueError("Expected detection classes and scores shaped [1, N]")
+    if count.size != 1:
+        raise ValueError("Expected a single detection count")
+    count = count.item()
+    boxes, class_ids, scores = boxes[0], class_ids[0], scores[0]
+    if not 0 <= count <= min(len(boxes), len(class_ids), len(scores)) or count != int(count):
+        raise ValueError(f"Invalid detection count: {count}")
+    return boxes, class_ids, scores, int(count)
 
 
 class SegmentsRunner:
     def __init__(
         self,
-        model_paths: List[str],
-        labels_path: Optional[str] = None,
-        input_file: Optional[str] = None,
-        delegate_path: Optional[str] = None,
+        model_paths: List[_Path],
+        labels_path: Optional[_Path] = None,
+        input_file: Optional[_Path] = None,
+        delegate_path: Optional[_Path] = None,
         device: Optional[str] = None,
     ):
-        self.model_paths = model_paths
+        if isinstance(model_paths, (str, bytes, Path)) or model_paths is None:
+            raise TypeError("model_paths must be a sequence of model paths")
+        self.model_paths = list(model_paths)
+        if not self.model_paths or any(
+            not isinstance(path, (str, Path)) or not str(path).strip()
+            for path in self.model_paths
+        ):
+            raise ValueError("model_paths must contain non-empty model paths")
+
+        # Import native dependencies only when constructing a runner.
+        try:
+            from pycoral.adapters import common
+            from pycoral.utils.dataset import read_label_file
+        except ImportError as error:
+            raise ImportError(
+                "Running Edge TPU models requires PyCoral and tflite_runtime"
+            ) from error
+
+        self.num_segments = len(self.model_paths)
         self.delegate_path = delegate_path
         self.device = device
-        self.num_segments: int = len(model_paths)
-
-        # Check if CE (Cache and Execution) mode
-        self.is_ce_mode = delegate_path and "_ce" in delegate_path
-        self.executing = False  # 모델 실행 중인지 확인 (Segment Switch 시 필요)
-
-        # Initialize interpreters based on mode
-        self.interpreters: List[tflite.Interpreter] = []
-        if self.is_ce_mode:
-            self.cache_interpreters: List[tflite.Interpreter] = []
-            self.is_cached: List[bool] = [False] * self.num_segments
-
-        if self.delegate_path:
-            _option = {}
-            if self.device:
-                _option["device"] = self.device
-                self.delegate = tflite.load_delegate(self.delegate_path, _option)
-            else:
-                self.delegate = tflite.load_delegate(self.delegate_path)
-
-        else:
-            self.delegate = None
-
-        self._base_dir = Path(__file__).resolve().parent
+        self.is_ce_mode = _is_ce_mode(delegate_path)
+        self.cur_idx = 0
+        self.executing = False
+        self.intermediate = {}
 
         if labels_path is None:
-            labels_file = self._base_dir / "test_data" / "imagenet_labels.txt"
-            self.labels = read_label_file(str(labels_file))
-        else:
-            self.labels = read_label_file(labels_path)
-
+            labels_path = _DATA_DIR / "imagenet_labels.txt"
+        self.labels = read_label_file(str(labels_path))
         if input_file is None:
-            image_file = self._base_dir / "test_data" / "parrot.jpg"
-            self.image = Image.open(str(image_file))
-        else:
-            self.image = Image.open(input_file)
+            input_file = _DATA_DIR / "parrot.jpg"
+        with Image.open(input_file) as source:
+            self.image = source.convert("RGB")
 
+        self.delegate = _load_delegate(delegate_path, device)
         self.make_interpreters()
         self.allocate_tensors_all()
 
-        self.intermediate = dict()
-        self.cur_idx = 0
-
         self.input_details = self.interpreters[0].get_input_details()
-        self.input_tensor_index = self.input_details[0]["index"]
-        self._dtype = self.input_details[0]["dtype"]
-        self.input_size = pycoral_common.input_size(self.interpreters[0])
-
-        self.output_details = self.interpreters[-1].get_output_details()[0]
+        outputs = self.interpreters[-1].get_output_details()
+        if not self.input_details or not outputs:
+            raise ValueError("Expected an input on the first segment and an output on the last")
+        image_input = self.input_details[0]
+        shape = image_input["shape"]
+        if len(shape) != 4 or shape[0] != 1 or shape[3] != 3 or min(shape[1:3]) <= 0:
+            raise ValueError(
+                f"Expected an RGB image input shaped [1, height, width, 3], got {shape}"
+            )
+        self.input_tensor_index = image_input["index"]
+        self._dtype = image_input["dtype"]
+        self.input_size = common.input_size(self.interpreters[0])
+        self.output_details = outputs[0]
         self.scale, self.zero_point = self.output_details["quantization"]
 
         self.proc_image = self.prepare_classification_image(self.image, self._dtype)
-
         self.prepare_detection_image(self.image)
 
     def make_interpreters(self):
-        if self.is_ce_mode:
-            # CE mode: find _c and _e model files
-            for model_path in self.model_paths:
-                path_obj = Path(model_path)
-                stem = path_obj.stem
-                suffix = path_obj.suffix
-                parent = path_obj.parent
+        from pycoral.utils.edgetpu import make_interpreter
 
-                # Create cache and execution model paths
-                cache_path = parent / f"{stem}_c{suffix}"
-                exec_path = parent / f"{stem}_e{suffix}"
-
-                # Create cache interpreter
-                cache_interp = make_interpreter(str(cache_path), delegate=self.delegate)
-                self.cache_interpreters.append(cache_interp)
-
-                # Create execution interpreter (stored in self.interpreters)
-                exec_interp = make_interpreter(str(exec_path), delegate=self.delegate)
-                self.interpreters.append(exec_interp)
-        else:
-            # Normal mode
-            for model_path in self.model_paths:
-                if self.delegate:
-                    interpreter = make_interpreter(str(model_path), delegate=self.delegate)
-                else:
-                    interpreter = make_interpreter(str(model_path), device=self.device)
-                self.interpreters.append(interpreter)
+        self.interpreters = []
+        self.cache_interpreters = []
+        self.is_cached = [False] * self.num_segments
+        options = {"device": self.device} if self.delegate is None else {"delegate": self.delegate}
+        for path in self.model_paths:
+            if self.is_ce_mode:
+                cache_path, path = _ce_model_paths(path)
+                self.cache_interpreters.append(make_interpreter(str(cache_path), **options))
+            self.interpreters.append(make_interpreter(str(path), **options))
 
     def allocate_tensors_all(self):
-        if self.is_ce_mode:
-            # Also allocate tensors for cache interpreters
-            for cache_interp in self.cache_interpreters:
-                cache_interp.allocate_tensors()
-
-        for interpreter in self.interpreters:
+        for interpreter in self.cache_interpreters + self.interpreters:
             interpreter.allocate_tensors()
 
     def set_image(self, new_img: Image.Image, detection=False):
+        if detection:
+            self.prepare_detection_image(new_img)
+            self.proc_image = None
+        else:
+            self.proc_image = self.prepare_classification_image(new_img, self._dtype)
+            self.det_scale = None
         self.image = new_img
 
-        if not self.interpreters:
-            return
-
-        _dtype = self.input_details[0]["dtype"]
-        if detection:
-            self.prepare_detection_image(self.image)
-        else:
-            self.proc_image = self.prepare_classification_image(self.image, _dtype)
-
     def prepare_classification_image(self, image: Image.Image, dtype):
-        try:
-            # interpreter의 (배치, 높이, 너비, 채널) 형태
-            _, input_h, input_w, _ = self.interpreters[0].get_input_details()[0]["shape"]
-            proc_image = image.convert("RGB").resize((input_w, input_h), Image.LANCZOS)
-            return np.asarray(proc_image, dtype=dtype)[np.newaxis, :]
-        except Exception as e:
-            print(f"Error while preparing classification image: {e}")
-            shape = self.interpreters[0].get_input_details()[0]["shape"]
-            return np.zeros(shape, dtype=dtype)
+        resized = _resize_rgb(image, self.input_size)
+        return np.asarray(resized, dtype=dtype)[np.newaxis, :]
 
     def prepare_detection_image(self, image: Image.Image):
-        _, scale = pycoral_common.set_resized_input(
+        from pycoral.adapters import common
+
+        _, self.det_scale = common.set_resized_input(
             self.interpreters[0],
             image.size,
-            lambda size: image.resize(size, Image.LANCZOS),
+            lambda size: _resize_rgb(image, size),
         )
-        self.det_scale = scale
+
+    def _check_index(self, idx):
+        if not isinstance(idx, Integral) or not 0 <= idx < self.num_segments:
+            raise IndexError(f"Invalid segment index {idx!r} for {self.num_segments} segments")
 
     def invoke_caching_idx(self, idx, profile=False):
-        """Invoke caching interpreter for the given segment index."""
-        if not self.is_ce_mode:
+        """Cache a segment once, marking it ready only after a successful invoke."""
+        self._check_index(idx)
+        if not self.is_ce_mode or self.is_cached[idx]:
             return
-
-        if self.is_cached[idx]:
-            return  # Already cached
-
-        cache_intp = self.cache_interpreters[idx]
-
-        start_time = time.perf_counter() if profile else None
-        cache_intp.invoke()
-
+        duration = self.invoke_interpreter(self.cache_interpreters[idx], profile=profile)
         self.is_cached[idx] = True
-
-        if profile:
-            return (time.perf_counter() - start_time) * 1000
+        return duration
 
     def invoke_all(self, task=None, profile=False):
         self.cur_idx = 0
@@ -177,125 +223,108 @@ class SegmentsRunner:
             self.invoke_and_next(task=task, profile=profile)
 
     def invoke_and_next(self, task=None, profile=False):
-        assert self.cur_idx < self.num_segments, "Current index exceeds number of segments."
+        durations = self.invoke_idx(self.cur_idx, task=task, profile=profile)
+        if profile:
+            h2d, execution, d2h = durations
+            print(f"[SegmentsRunner] h2d: {h2d}, exec: {execution}, d2h: {d2h}")
 
-        if not profile:
-            self.invoke_idx(self.cur_idx, task=task)
-        else:
-            h2d, exec, d2h = self.invoke_idx(self.cur_idx, task=task, profile=profile)
-            print(f"[SegmentsRunner] h2d: {h2d}, exec: {exec}, d2h: {d2h}")
-
-        if self.cur_idx < self.num_segments - 1:
-            self.cur_idx += 1
-            return 0
-        elif self.cur_idx == self.num_segments - 1:
+        self.cur_idx += 1
+        if self.cur_idx == self.num_segments:
             self.cur_idx = 0
-            self.executing = False
             return 1
-        else:
-            raise RuntimeError("Index out of range after invoke.")
+        return 0
 
     def invoke_idx(self, idx, task=None, profile=False):
+        self._check_index(idx)
+        if task not in (None, "classification", "detection"):
+            raise ValueError(f"Unknown task: {task!r}")
         self.executing = True
+        try:
+            if self.is_ce_mode:
+                cache_dur = self.invoke_caching_idx(idx, profile=profile)
+                if profile:
+                    print(f"[SegmentsRunner] cache: {cache_dur}")
 
-        # CE mode: invoke caching first if not cached
-        if self.is_ce_mode:
-            cache_dur = self.invoke_caching_idx(idx, profile=profile)
-            if profile:
-                print(f"[SegmentsRunner] cache: {cache_dur}")
+            interpreter = self.interpreters[idx]
+            h2d_dur = self.set_input(idx, task=task, profile=profile)
+            exec_dur = self.invoke_interpreter(interpreter, profile=profile)
+            d2h_dur = self.store_output_tensors(interpreter, profile=profile)
+        except Exception:
+            self.executing = False
+            raise
 
-        interpreter = self.interpreters[idx]
-        h2d_dur = self.set_input(idx, task=task, profile=profile)
-        exec_dur = self.invoke_interpreter(interpreter, profile=profile)
-        d2h_dur = self.store_output_tensors(interpreter, profile=profile)
-
+        self.executing = idx < self.num_segments - 1
         if profile:
             return h2d_dur, exec_dur, d2h_dur
 
     def set_input(self, idx, task=None, profile=False):
-        start_time = time.perf_counter() if profile else None
-
+        self._check_index(idx)
+        start = time.perf_counter() if profile else None
         if idx == 0:
+            # Skip connections may span several segments, but never two runs.
+            self.intermediate.clear()
             self.set_initial_input(task=task)
         else:
             self.set_intermediate_input(self.interpreters[idx])
-
-        if profile:
-            return (time.perf_counter() - start_time) * 1000
+        return _elapsed_ms(start)
 
     def set_initial_input(self, task=None):
-        if task != "detection" and self.proc_image is not None:
-            self.interpreters[0].set_tensor(self.input_tensor_index, self.proc_image)
-        # detection의 경우 set_resized_input에서 이미 수행
+        if task == "detection":
+            if self.det_scale is None:
+                self.prepare_detection_image(self.image)
+            return
+        if self.proc_image is None:
+            self.proc_image = self.prepare_classification_image(self.image, self._dtype)
+        self.interpreters[0].set_tensor(self.input_tensor_index, self.proc_image)
+        # Classification overwrites the input populated by set_resized_input.
+        self.det_scale = None
 
     def set_intermediate_input(self, interpreter):
-        input_details = interpreter.get_input_details()
-        for input_detail in input_details:
-            in_name = input_detail["name"]
-            if in_name in self.intermediate:
-                interpreter.set_tensor(input_detail["index"], self.intermediate[in_name])
+        inputs = interpreter.get_input_details()
+        missing = [item["name"] for item in inputs if item["name"] not in self.intermediate]
+        if missing:
+            raise ValueError(f"Missing intermediate input tensors: {', '.join(missing)}")
+        for item in inputs:
+            interpreter.set_tensor(item["index"], self.intermediate[item["name"]])
 
     def invoke_interpreter(self, interpreter, profile=False):
-        start_time = time.perf_counter() if profile else None
+        start = time.perf_counter() if profile else None
         interpreter.invoke()
-        if profile:
-            return (time.perf_counter() - start_time) * 1000
+        return _elapsed_ms(start)
 
     def store_output_tensors(self, interpreter, profile=False):
-        start_time = time.perf_counter() if profile else None
-
-        for output_detail in interpreter.get_output_details():
-            self.intermediate[output_detail["name"]] = interpreter.get_tensor(output_detail["index"])
-
-        if profile:
-            return (time.perf_counter() - start_time) * 1000
+        start = time.perf_counter() if profile else None
+        for item in interpreter.get_output_details():
+            self.intermediate[item["name"]] = interpreter.get_tensor(item["index"])
+        return _elapsed_ms(start)
 
     def get_result(self, top_n=1, detection=False, score_threshold=0.4):
         if detection:
             result = self.get_detection_result(score_threshold)
         else:
             result = self.get_classification_result(top_n)
-
-        self.intermediate = {}
+        self.intermediate.clear()
         return result
 
     def get_classification_result(self, top_n=1):
-        output_data = self.interpreters[-1].tensor(self.output_details["index"])().flatten()
+        if not isinstance(top_n, Integral) or top_n < 1:
+            raise ValueError("top_n must be a positive integer")
+        from pycoral.adapters import classify
 
-        if np.issubdtype(self.output_details["dtype"], np.integer):
-            scores = self.scale * (output_data.astype(np.int64) - self.zero_point)
-        else:
-            scores = output_data.copy()
-
-        classes = pycoral_classify.get_classes_from_scores(scores, top_n, score_threshold=0.0)
+        output = self.interpreters[-1].tensor(self.output_details["index"])()
+        scores = _classification_scores(output, self.scale, self.zero_point)
+        classes = classify.get_classes_from_scores(scores, top_n, score_threshold=0.0)
         return {self.labels.get(c.id, c.id): float(c.score) for c in classes}
 
     def get_detection_result(self, score_threshold=0.4):
-        interpreter = self.interpreters[-1]
-        signature_list = interpreter._get_full_signature_list()
+        from pycoral.adapters.detect import BBox
 
-        if signature_list:
-            if len(signature_list) > 1:
-                raise ValueError("Only support model with one signature.")
-            signature = signature_list[next(iter(signature_list))]
-            count = int(interpreter.tensor(signature["outputs"]["output_0"])()[0])
-            scores = interpreter.tensor(signature["outputs"]["output_1"])()[0]
-            class_ids = interpreter.tensor(signature["outputs"]["output_2"])()[0]
-            boxes = interpreter.tensor(signature["outputs"]["output_3"])()[0]
-        elif pycoral_common.output_tensor(interpreter, 3).size == 1:
-            boxes = pycoral_common.output_tensor(interpreter, 0)[0]
-            class_ids = pycoral_common.output_tensor(interpreter, 1)[0]
-            scores = pycoral_common.output_tensor(interpreter, 2)[0]
-            count = int(pycoral_common.output_tensor(interpreter, 3)[0])
-        else:
-            scores = pycoral_common.output_tensor(interpreter, 0)[0]
-            boxes = pycoral_common.output_tensor(interpreter, 1)[0]
-            count = int(pycoral_common.output_tensor(interpreter, 2)[0])
-            class_ids = pycoral_common.output_tensor(interpreter, 3)[0]
-
+        if self.det_scale is None:
+            raise ValueError("Prepare detection input with task='detection' before reading results")
+        boxes, class_ids, scores, count = _detection_outputs(self.interpreters[-1])
         width, height = self.input_size
         scale_w, scale_h = self.det_scale
-        sx, sy = (width / scale_w, height / scale_h)
+        sx, sy = width / scale_w, height / scale_h
 
         def make_object(i):
             ymin, xmin, ymax, xmax = boxes[i]

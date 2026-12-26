@@ -6,36 +6,54 @@ safety net so that future refactors can be verified green-before / green-after.
 
 Baselines were captured from the code as-of segments_runner 1.1.0.
 
-Out of scope (hardware-dependent, not covered here):
-  - SegmentsRunner.__init__  — calls make_interpreter / load_delegate at construction.
-  - SegmentsRunner.make_interpreters — same.
-  - SegmentsRunner.invoke_* family — requires live tflite interpreters.
-  - SegmentsRunner.get_classification_result / get_detection_result — needs
-    live interpreter tensor accessors.
-  - prepare_detection_image — calls pycoral_common.set_resized_input which
-    internally touches the interpreter tensor layout.
+The runner's constructor, invocation, and output paths are covered with mock
+interpreters in test_runner.py.
 """
 
-import collections
+from collections import namedtuple
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from segments_runner.segments_runner import (
+    Class,
+    Object,
+    _ce_model_paths,
+    _classification_scores,
+    _is_ce_mode,
+)
+
 # ---------------------------------------------------------------------------
 # helpers shared across tests
 # ---------------------------------------------------------------------------
 
-_TEST_DATA_DIR = Path(__file__).resolve().parent.parent / "segments_runner" / "test_data"
+_TEST_DATA_DIR = Path(__file__).resolve().parents[1] / "src" / "segments_runner" / "test_data"
+try:
+    from pycoral.adapters.detect import BBox
+except ModuleNotFoundError as error:
+    if error.name.split(".")[0] not in ("pycoral", "tflite_runtime"):
+        raise
+    # The Object tests need only a record. Geometry tests require real PyCoral.
+    BBox = namedtuple("BBox", "xmin ymin xmax ymax")
+    _HAS_PYCORAL = False
+else:
+    _HAS_PYCORAL = True
+
+
+def _bundled_labels(filename):
+    path = _TEST_DATA_DIR / filename
+    if _HAS_PYCORAL:
+        from pycoral.utils.dataset import read_label_file
+
+        return read_label_file(str(path))
+    # All bundled files use one label per line, with implicit zero-based IDs.
+    return dict(enumerate(path.read_text(encoding="utf-8").splitlines()))
 
 
 # ---------------------------------------------------------------------------
 # namedtuple constructors (Class, Object)
 # ---------------------------------------------------------------------------
-
-from segments_runner.segments_runner import Class, Object
-from pycoral.adapters.detect import BBox
-
 
 class TestClassNamedTuple:
     """Class namedtuple carries id and score fields."""
@@ -76,6 +94,7 @@ class TestObjectNamedTuple:
 # BBox pure geometry (pycoral.adapters.detect.BBox)
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(not _HAS_PYCORAL, reason="Tests PyCoral's own BBox implementation")
 class TestBBoxGeometry:
     """BBox.scale and BBox.map are pure arithmetic — no hardware involved."""
 
@@ -115,50 +134,41 @@ class TestBBoxGeometry:
 # ---------------------------------------------------------------------------
 
 class TestLabelFileParsing:
-    """pycoral.utils.dataset.read_label_file parses plain-text label files.
-    These tests pin the contents of the bundled test_data label files and the
+    """These tests pin the contents of the bundled test_data label files and the
     label-lookup pattern used in get_classification_result.
     """
 
     def test_imagenet_labels_count(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "imagenet_labels.txt"))
+        labels = _bundled_labels("imagenet_labels.txt")
         assert len(labels) == 1001
 
     def test_imagenet_label_zero_is_background(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "imagenet_labels.txt"))
+        labels = _bundled_labels("imagenet_labels.txt")
         assert labels[0] == "background"
 
     def test_imagenet_label_1000_is_toilet_tissue(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "imagenet_labels.txt"))
+        labels = _bundled_labels("imagenet_labels.txt")
         assert labels[1000] == "toilet tissue, toilet paper, bathroom tissue"
 
     def test_imagenet_missing_key_falls_back_to_id(self):
         """Pins the .get(c.id, c.id) lookup pattern in get_classification_result."""
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "imagenet_labels.txt"))
+        labels = _bundled_labels("imagenet_labels.txt")
         assert labels.get(1001, 1001) == 1001
 
     def test_coco_labels_count(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "coco_labels.txt"))
+        labels = _bundled_labels("coco_labels.txt")
         assert len(labels) == 90
 
     def test_coco_label_zero_is_person(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "coco_labels.txt"))
+        labels = _bundled_labels("coco_labels.txt")
         assert labels[0] == "person"
 
     def test_inat_bird_labels_count(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "inat_bird_labels.txt"))
+        labels = _bundled_labels("inat_bird_labels.txt")
         assert len(labels) == 965
 
     def test_inat_bird_label_zero(self):
-        from pycoral.utils.dataset import read_label_file
-        labels = read_label_file(str(_TEST_DATA_DIR / "inat_bird_labels.txt"))
+        labels = _bundled_labels("inat_bird_labels.txt")
         assert labels[0] == "Haemorhous cassinii (Cassin's Finch)"
 
 
@@ -176,15 +186,7 @@ class TestCEModePathDerivation:
     require hardware).
     """
 
-    @staticmethod
-    def _derive_ce_paths(model_path: str):
-        path_obj = Path(model_path)
-        stem = path_obj.stem
-        suffix = path_obj.suffix
-        parent = path_obj.parent
-        cache_path = parent / f"{stem}_c{suffix}"
-        exec_path = parent / f"{stem}_e{suffix}"
-        return cache_path, exec_path
+    _derive_ce_paths = staticmethod(_ce_model_paths)
 
     def test_mobilenet_segment_cache_path(self):
         cache, _ = self._derive_ce_paths(
@@ -220,9 +222,7 @@ class TestCEModePathDerivation:
 class TestIsCEModeDetection:
     """Pins the is_ce_mode flag logic from SegmentsRunner.__init__."""
 
-    @staticmethod
-    def _is_ce(delegate_path):
-        return bool(delegate_path and "_ce" in delegate_path)
+    _is_ce = staticmethod(_is_ce_mode)
 
     def test_ce_delegate_path_returns_true(self):
         assert self._is_ce("/usr/lib/libedgetpu_ce.so") is True
@@ -261,13 +261,13 @@ class TestScoreDequantization:
         scale = 0.00390625  # 1/256
         zero_point = 128
         output_data = np.array([128, 200, 100], dtype=np.uint8)
-        scores = scale * (output_data.astype(np.int64) - zero_point)
+        scores = _classification_scores(output_data, scale, zero_point)
         expected = np.array([0.0, 0.28125, -0.109375])
         np.testing.assert_allclose(scores, expected)
 
     def test_float_output_is_copied_not_aliased(self):
         output_data = np.array([0.1, 0.9, 0.5], dtype=np.float32)
-        scores = output_data.copy()
+        scores = _classification_scores(output_data, 1, 0)
         scores[0] = 999.0
         assert output_data[0] == pytest.approx(0.1)  # original unchanged
 
@@ -284,6 +284,10 @@ class TestDefaultResourcePaths:
         base_dir = Path(sr_module.__file__).resolve().parent
         assert (base_dir / "test_data" / "imagenet_labels.txt").exists()
 
+    @pytest.mark.skipif(
+        not any(_TEST_DATA_DIR.glob("*.jpg")),
+        reason="The sample images are absent from this source snapshot",
+    )
     def test_default_image_file_exists(self):
         import segments_runner.segments_runner as sr_module
         base_dir = Path(sr_module.__file__).resolve().parent

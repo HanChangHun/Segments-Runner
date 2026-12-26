@@ -37,6 +37,17 @@ uv pip install .
 
 ## Usage Examples
 
+Pass a non-empty sequence of model paths in execution order. Each input
+after the first segment must match an earlier output by tensor name.
+Use `input_file` when the optional `test_data/parrot.jpg` sample is absent.
+If a delegate path contains `_ce`, supply the base model names. The runner
+opens the corresponding `_c` and `_e` files and caches each segment once.
+
+`invoke_all()` runs the whole chain. For scheduling one segment at a time,
+`invoke_and_next()` returns `0` while segments remain and `1` after the
+last segment, resetting the index for the next image. `invoke_idx(i, profile=True)`
+returns input transfer, execution, and output transfer times in milliseconds.
+
 ### Classification Example
 
 Below is a quick example of running two classification model segments on a single image:
@@ -103,3 +114,11 @@ for obj in detection_results:
     label_name = runner.labels.get(obj.id, obj.id)
     print(f"Detected {label_name} with score {obj.score:.2f} at {obj.bbox}")
 ```
+
+## Offline tests
+
+Run `python -B -m pytest -p no:cacheprovider` from the project root with
+pytest, NumPy, and Pillow available. Mock interpreters exercise segment
+execution, caching, and result handling without models or a device. The
+PyCoral geometry checks and sample image check require their respective
+dependencies. Running real models requires PyCoral and TensorFlow Lite.
